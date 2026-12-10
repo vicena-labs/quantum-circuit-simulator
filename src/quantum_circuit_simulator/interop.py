@@ -29,7 +29,14 @@ ANGLED = ("RX", "RY", "RZ", "RZZ")   # native ops that carry an angle
 # Gates the converter decomposes itself; Qiskit transpiles anything else to these.
 SUPPORTED_GATES = sorted(NATIVE_ONE | ROTATIONS | {
     "id", "sxdg", "s", "sdg", "t", "tdg", "p", "u1", "u2", "u3", "u", "r", "cx", "cy", "cz",
-    "ecr", "swap", "rzz", "rxx", "ryy", "rzx", "cp", "cu1", "crx", "cry", "crz", "ch", "ccx", "cswap"})
+    "ecr", "swap", "rzz", "rxx", "ryy", "rzx", "cp", "cu1", "crx", "cry", "crz", "ch", "ccx", "cswap", "iswap"})
+# fSim-family gates: Google's native entanglers. fsim(theta, phi) is Cirq's FSimGate,
+# [[1,0,0,0],[0,cos t,-i sin t,0],[0,-i sin t,cos t,0],[0,0,0,e^{-i phi}]]; syc is fSim(pi/2, pi/6),
+# sqrt_iswap fSim(-pi/4, 0) and iswap fSim(-pi/2, 0), as in Cirq. The OpenQASM 2 reader and
+# Programs accept them by these names; a chip that lists them keeps them native when compiling.
+FSIM_ANGLES = {"syc": (math.pi / 2, math.pi / 6), "sqrt_iswap": (-math.pi / 4, 0.0),
+               "sqrt_iswap_inv": (math.pi / 4, 0.0), "iswap": (-math.pi / 2, 0.0)}
+FSIM_GATES = sorted({"fsim", *FSIM_ANGLES})
 _IGNORED = {"barrier", "delay", "id", "i"}
 GATE_END = "END"   # marker op: a multi-qubit source gate ends here (no operation of its own)
 MAX_SHARED_PARAMETERS = 4096
@@ -89,6 +96,7 @@ class Program:
     n_qubits: int
     instructions: list
     parameters: list = field(default_factory=list)
+    labels: list = field(default_factory=list)   # the source's qubit of each wire, e.g. cirq.GridQubit; [] if none
 
     def bind(self, values):
         """A parameter-free copy with numeric angles, from a mapping or a sequence."""
@@ -96,7 +104,8 @@ class Program:
             values = dict(zip(self.parameters, values, strict=True))
         def number(a):
             return a.base + a.scale * float(values[a.parameter]) if isinstance(a, Angle) else a
-        return Program(self.n_qubits, [(g, q, [number(a) for a in angles]) for g, q, angles in self.instructions])
+        return Program(self.n_qubits, [(g, q, [number(a) for a in angles]) for g, q, angles in self.instructions],
+                       labels=list(self.labels))
 
     def to_qasm(self, values=None):
         """OpenQASM 2 text; parameters need values, since OpenQASM 2 has none."""
@@ -195,6 +204,8 @@ def source_instructions(circuit, values=None):
     Instructions are (name, qubits, parameters) in the converters' gate vocabulary,
     the form the compiler routes before lowering.
     """
+    if _is_cirq(circuit):
+        circuit = from_cirq(circuit)
     if isinstance(circuit, Program):
         program = circuit.bind(values) if values is not None and circuit.parameters else circuit
         return program.n_qubits, list(program.instructions), list(program.parameters) or None
@@ -220,6 +231,10 @@ def source_instructions(circuit, values=None):
     return circuit.num_qubits, instructions, list(circuit.parameters)
 
 
+def _is_cirq(circuit):
+    return type(circuit).__module__.startswith("cirq") and hasattr(circuit, "all_operations")
+
+
 def _binding(circuit, values):
     params = list(circuit.parameters)
     if isinstance(values, dict):
@@ -229,6 +244,81 @@ def _binding(circuit, values):
     if len(values) != len(params):
         raise ConversionError(f"expected {len(params)} parameter values, got {len(values)}")
     return dict(zip(params, map(float, values)))
+
+
+def from_cirq(circuit, qubits=None):
+    """A `Program` from a Cirq circuit, so Cirq-built circuits (Google's Sycamore-gate circuits
+    among them) run and compile here without rewriting.
+
+    Wire i is qubits[i], by default sorted(circuit.all_qubits()); Program.labels keeps them, so
+    `compile_circuit(program, chip, layout=chip.grid_index(program.labels))` places each wire on
+    the grid qubit the circuit names. fSim-family gates (FSimGate, SycamoreGate, ISwapPowGate,
+    PhasedFSimGate without its zeta/chi/gamma phases) stay fSim gates; CZ, ZZ, XX, YY powers,
+    CNOT and SWAP map to their rotations; any other one-qubit gate becomes RZ RY RZ from its
+    matrix; other gates are decomposed by Cirq. Final measurements are dropped (observables
+    and samples are in the Z basis); Cirq's global phases are ignored.
+    """
+    try:
+        import cirq
+    except ImportError as exc:
+        raise ConversionError("from_cirq needs Cirq", "pip install cirq-core") from exc
+    import numpy as np
+    qubits = list(qubits) if qubits is not None else sorted(circuit.all_qubits())
+    wire = {q: i for i, q in enumerate(qubits)}
+    instructions = []
+    pi = math.pi
+
+    def add(op, depth=0):
+        gate = op.gate
+        ws = [wire[q] for q in op.qubits]
+        if gate is None or cirq.is_measurement(op):
+            if gate is None and not cirq.is_measurement(op) and depth < 20:
+                for inner in cirq.decompose_once(op):
+                    add(inner, depth + 1)
+            return
+        if cirq.is_parameterized(op):
+            raise ConversionError(f"{op} has a symbolic parameter", "resolve Cirq parameters first (cirq.resolve_parameters)")
+        if isinstance(gate, cirq.IdentityGate):
+            return
+        if isinstance(gate, cirq.FSimGate):
+            instructions.append(("fsim", ws, [float(gate.theta), float(gate.phi)]))
+        elif isinstance(gate, cirq.PhasedFSimGate) and all(abs(float(v)) < 1e-12 for v in (gate.zeta, gate.chi, gate.gamma)):
+            instructions.append(("fsim", ws, [float(gate.theta), float(gate.phi)]))
+        elif isinstance(gate, cirq.ISwapPowGate):
+            instructions.append(("fsim", ws, [-pi * float(gate.exponent) / 2, 0.0]))
+        elif isinstance(gate, cirq.CZPowGate):
+            instructions.append(("cp", ws, [pi * float(gate.exponent)]))
+        elif isinstance(gate, (cirq.ZZPowGate, cirq.XXPowGate, cirq.YYPowGate)):
+            name = {cirq.ZZPowGate: "rzz", cirq.XXPowGate: "rxx", cirq.YYPowGate: "ryy"}[type(gate)]
+            instructions.append((name, ws, [pi * float(gate.exponent)]))
+        elif isinstance(gate, cirq.CNotPowGate) and float(gate.exponent) == 1:
+            instructions.append(("cx", ws, []))
+        elif isinstance(gate, cirq.SwapPowGate) and float(gate.exponent) == 1:
+            instructions.append(("swap", ws, []))
+        elif len(ws) == 1 and cirq.has_unitary(gate):
+            # U = e^{i a} RZ(c) RY(b) RZ(d); applied right to left, so RZ(d) first.
+            u = cirq.unitary(gate)
+            u = u / np.sqrt(np.linalg.det(u))
+            b = 2 * math.atan2(abs(u[1, 0]), abs(u[0, 0]))
+            plus, minus = np.angle(u[1, 1]) if abs(u[1, 1]) > 1e-12 else 0.0, np.angle(u[1, 0]) if abs(u[1, 0]) > 1e-12 else 0.0
+            c, d = plus + minus, plus - minus
+            steps = (("rz", d), ("ry", b), ("rz", c)) if abs(b) > 1e-12 else (("rz", 2 * plus),)
+            for name, angle in steps:
+                if abs(math.remainder(angle, 4 * pi)) > 1e-12:
+                    instructions.append((name, ws, [float(angle)]))
+        elif depth < 20:
+            try:
+                inner = cirq.decompose_once(op)
+            except TypeError:
+                raise ConversionError(f"cannot convert {op}", "decompose it in Cirq into standard gates first") from None
+            for item in inner:
+                add(item, depth + 1)
+        else:
+            raise ConversionError(f"cannot convert {op}", "decompose it in Cirq into standard gates first")
+
+    for op in circuit.all_operations():
+        add(op)
+    return Program(len(qubits), instructions, labels=qubits)
 
 
 def from_qasm(text, *, noise=None, max_terms=DEFAULT_MAX_TERMS):
@@ -249,7 +339,20 @@ def _build(n, instructions, noise, max_terms):
     return _emit(n, ops, params, noise.readout if noise else None, max_terms)
 
 
-def _lower(instructions, noise=None, direct=False):
+def _fsim_angles(name, angles):
+    """(theta, phi) of an fSim-family gate; phi must be a number (only theta can be a shared parameter)."""
+    if name != "fsim":
+        return FSIM_ANGLES[name]
+    if len(angles) != 2:
+        raise ConversionError("fsim takes two angles, fsim(theta, phi)")
+    theta, phi = angles
+    if isinstance(phi, Angle) or getattr(phi, "parameters", None):
+        raise ConversionError("fsim's phi must be a number; only theta can be a shared parameter",
+                              "pass numeric values for phi")
+    return theta, float(phi)
+
+
+def _lower(instructions, noise=None, direct=False, fsim=False):
     """Native ops (prim, wires, base, parameter index, scale) and the shared parameters.
 
     prim is a native gate name, or "DEPOL" with its probability as base when
@@ -257,7 +360,9 @@ def _lower(instructions, noise=None, direct=False):
     direct=True keeps ZZ-type rotations as one RZZ stage instead of a chip's
     CZ decomposition: the same operator in one stage instead of seven, which
     makes Pauli propagation several times faster. Only the compiler needs the
-    chip's own gates.
+    chip's own gates. fSim-family gates stay one FSIM stage when direct or
+    fsim=True (a chip that runs them natively), else they become RXX, RYY and
+    a controlled phase, and so CZ gates.
     """
     measured = set()
     ops, params = [], []
@@ -276,8 +381,12 @@ def _lower(instructions, noise=None, direct=False):
         if name not in _DECOMPOSE:
             raise ConversionError(f"unsupported gate {name!r}",
                                   "install Qiskit so unknown gates are transpiled, or use: " + ", ".join(SUPPORTED_GATES))
-        decompose = _DIRECT.get(name, _DECOMPOSE[name]) if direct else _DECOMPOSE[name]
-        for prim, wires, angle in decompose(qubits, angles):
+        if name in FSIM_GATES and (direct or fsim):
+            decomposed = [("FSIM", qubits, _fsim_angles(name, angles))]
+        else:
+            decompose = _DIRECT.get(name, _DECOMPOSE[name]) if direct else _DECOMPOSE[name]
+            decomposed = decompose(qubits, angles)
+        for prim, wires, angle in decomposed:
             ops.append((prim, list(wires), angle))
         if len(qubits) >= 2:
             # Marks the end of a multi-qubit source gate: the compiler applies the gate's error here,
@@ -290,9 +399,10 @@ def _lower(instructions, noise=None, direct=False):
     # Map symbolic angles to shared parameters, or fail with a clear request for values.
     resolved = []
     for prim, wires, angle in ops:
-        if prim in ANGLED:
+        if prim in ANGLED or prim == "FSIM":
+            theta, phi = angle if prim == "FSIM" else (angle, None)
             try:
-                base, source, scale = _angle(angle)
+                base, source, scale = _angle(theta)
             except _NotShareable:
                 raise ConversionError(f"angle {angle} is not linear in one parameter (k*p + b)",
                                       "pass numeric values for the parameters (values=...)") from None
@@ -301,7 +411,7 @@ def _lower(instructions, noise=None, direct=False):
                 if source not in params:
                     params.append(source)
                 index = params.index(source)
-            resolved.append((prim, wires, base, index, scale))
+            resolved.append((prim, wires, base if phi is None else (base, phi), index, scale))
         else:
             resolved.append((prim, wires, angle, -1, 1.0))
     if len(params) > MAX_SHARED_PARAMETERS:
@@ -326,6 +436,8 @@ def _emit(n, ops, params, readout, max_terms):
             c.relax(wires[0], *base)
         elif prim in ANGLED:
             c.gate(prim, wires, base, index, scale if index >= 0 else 1.0)
+        elif prim == "FSIM":
+            c.fsim(wires, base[0], base[1], index, scale if index >= 0 else 1.0)
         else:
             c.gate(prim, wires)
     if readout is not None:
@@ -414,6 +526,15 @@ _DECOMPOSE = {
                        + _cx(q[0], q[1]) + [("RZ", [q[1]], _half(a[0]))],
 }
 _DECOMPOSE["cu1"] = _DECOMPOSE["cp"]
+
+
+def _fsim_cz(q, theta, phi):
+    """fSim(theta, phi) = RXX(theta) RYY(theta) CP(-phi): the three commute, since fSim conserves
+    excitations; RXX and RYY rotate within {01, 10} and CP(-phi) phases |11>."""
+    return _DECOMPOSE["rxx"](q, [theta]) + _DECOMPOSE["ryy"](q, [theta]) + _DECOMPOSE["cp"](q, [_neg(phi)])
+
+
+_DECOMPOSE.update({name: (lambda name: lambda q, a: _fsim_cz(q, *_fsim_angles(name, a)))(name) for name in FSIM_GATES})
 
 # Two-qubit rotations as one RZZ stage, in their own basis frames; used when no chip's gate set applies.
 _DIRECT = {
@@ -612,7 +733,18 @@ def parse_observable(spec, n_qubits=None):
     terms = []
     text = spec.replace(" ", "")
     # Split on signs, but not on the sign of an exponent such as 1e-3.
-    chunks = [c for c in re.split(r"(?<![0-9.][eE])(?=[+-])", text) if c]
+    chunks, carried = [], ""
+    for chunk in (c for c in re.split(r"(?<![0-9.][eE])(?=[+-])", text) if c):
+        if chunk in "+-":   # a lone sign, as in "a + -b": it applies to the next term
+            carried = "-" if (carried == "-") != (chunk == "-") else "+"
+            continue
+        if carried:
+            sign = "-" if (carried == "-") != (chunk[0] == "-") else "+"
+            chunk = sign + (chunk[1:] if chunk[0] in "+-" else chunk)
+            carried = ""
+        chunks.append(chunk)
+    if carried:
+        raise ConversionError(f"observable {spec!r} ends with a sign", 'write terms like "0.5*Z0*Z1 - X3"')
     for chunk in chunks:
         sign, body = (chunk[0], chunk[1:]) if chunk[0] in "+-" else ("", chunk)
         coefficient, factors = 1.0, body
@@ -734,6 +866,8 @@ def convert(circuit, *, noise=None, max_terms=DEFAULT_MAX_TERMS, values=None):
         return Converted(circuit, list(range(circuit.n_parameters)))
     if isinstance(circuit, str):
         return from_qasm(circuit, noise=noise, max_terms=max_terms)
+    if _is_cirq(circuit):
+        circuit = from_cirq(circuit)
     if isinstance(circuit, Program):
         converted = _build(circuit.n_qubits, circuit.instructions, Noise.coerce(noise), max_terms)
         converted.source_order = list(circuit.parameters)

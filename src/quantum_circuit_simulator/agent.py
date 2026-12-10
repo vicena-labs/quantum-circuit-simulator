@@ -36,7 +36,14 @@ def capabilities():
             "openqasm2": "built in, no dependencies",
             "openqasm3": "needs `pip install qiskit qiskit-qasm3-import`",
             "qiskit": "quantum_circuit_simulator.interop.from_qiskit and quantum_circuit_simulator.estimator.Estimator (Qiskit Estimator V2)",
+            "cirq": "quantum_circuit_simulator.interop.from_cirq (needs cirq-core); compile_circuit accepts Cirq circuits",
         },
+        "fsim_gates": "OpenQASM 2 and Programs accept fsim(theta, phi) (Cirq's FSimGate), syc = fSim(pi/2, pi/6), "
+                      "sqrt_iswap and iswap; chips that list syc or sqrt_iswap (google_rainbow, google_weber) keep them "
+                      "native with each coupler's calibrated error and theta/phi offset",
+        "device_noise_values": "real chips take noise=calibrated (default, every qubit and coupler its own values) or "
+                               "noise=median (all at the chip median): --device-param noise=median or NAME:noise=median; "
+                               "compile reports list noise_budget.outliers, values on the circuit >= 5x the chip median",
         "native_gates": ["H", "SX", "X", "Y", "Z", "RX", "RY", "RZ", "RZZ", "CZ", "ECR", "FSIM", "UNITARY (any fixed 1- or 2-qubit matrix)"],
         "devices": "chip catalogue: `quantum-circuit-simulator devices`; describe one with `quantum-circuit-simulator device NAME`; "
                    "apply a chip's noise and check its connectivity with --device on run and plan; "

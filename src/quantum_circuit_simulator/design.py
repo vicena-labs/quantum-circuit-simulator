@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from .devices import Device
+from .devices import Device, remap_calibrations
 from .topology import Topology
 
 
@@ -63,7 +63,8 @@ def remove_qubits(chip, qubits):
     out = _rebuild(chip, len(keep), edges, errors, f"{chip.name}-{len(dead)}q",
                    coordinates=tuple(chip.coordinates[q] for q in keep) if chip.coordinates else ())
     return replace(out, parameters={**out.parameters, "renumbering": {str(k): v for k, v in renumber.items()}},
-                   qubit_overrides={renumber[q]: v for q, v in chip.qubit_overrides.items() if q in renumber})
+                   qubit_overrides={renumber[q]: v for q, v in chip.qubit_overrides.items() if q in renumber},
+                   gate_calibrations=remap_calibrations(chip.gate_calibrations, renumber))
 
 
 def modular(module, modules, *, links="ring", links_per_pair=1, link_error=None, name=None):
@@ -104,6 +105,8 @@ def modular(module, modules, *, links="ring", links_per_pair=1, link_error=None,
     out = replace(module, name=name or f"{module.name}x{modules}-{links}",
                   topology=Topology(n * modules, tuple(edges)), coupler_errors=errors, family=family,
                   coordinates=coordinates, qubit_overrides=overrides,
+                  gate_calibrations=remap_calibrations(module.gate_calibrations,
+                                                       [{q: q + m * n for q in range(n)} for m in range(modules)]),
                   description=f"{modules} copies of {module.name} joined in a {links} by {links_per_pair} "
                               "link(s) per pair of modules.",
                   parameters={"module": module.name, "modules": modules, "links": links,

@@ -32,9 +32,17 @@ CACHE = ROOT / "build" / "import-circuits.jsonl"
 
 
 def main():
-    """`python tools/import_external.py [devices|circuits]`; both when no part is named."""
+    """`python tools/import_external.py [devices|circuits|google]`; devices and circuits when no part is named.
+    "google" regenerates only the Google chips, keeping the other bundled devices as they are."""
     parts = sys.argv[1:] or ["devices", "circuits"]
     DATA.mkdir(exist_ok=True)
+    if "google" in parts:
+        with gzip.open(DATA / "devices.json.gz", "rt", encoding="utf-8") as f:
+            bundle = json.load(f)
+        bundle["devices"] = {**{k: v for k, v in bundle["devices"].items() if not k.startswith("google_")},
+                             **google_devices()}
+        write(DATA / "devices.json.gz", bundle)
+        print(f"{len(bundle['devices'])} devices", flush=True)
     if "devices" in parts:
         devices = {**ibm_devices(), **google_devices()}
         write(DATA / "devices.json.gz", {"schema": "quantum-circuit-simulator-device-bundle/1", "devices": devices})
@@ -227,19 +235,51 @@ def props_value(items, name, scale):
 GOOGLE = {
     # processor: (description, one-qubit duration s, two-qubit duration s, two-qubit metric, two-qubit gate)
     "rainbow": ("Google Rainbow (Sycamore family, 23 qubits)", 25e-9, 32e-9,
-                "two_qubit_parallel_sqrt_iswap_gate_xeb_pauli_error_per_cycle", "sqrt_iswap"),
+                "two_qubit_parallel_sqrt_iswap_gate_xeb_pauli_error_per_cycle", "sqrt_iswap", ("syc", "sqrt_iswap")),
     "weber": ("Google Weber (Sycamore family, 53 qubits)", 25e-9, 32e-9,
-              "two_qubit_parallel_sqrt_iswap_gate_xeb_pauli_error_per_cycle", "sqrt_iswap"),
+              "two_qubit_parallel_sqrt_iswap_gate_xeb_pauli_error_per_cycle", "sqrt_iswap", ("syc", "sqrt_iswap")),
     "willow_pink": ("Google Willow Pink (Willow family, 105 qubits)", 25e-9, 42e-9,
-                    "two_qubit_parallel_cz_gate_xeb_pauli_error_per_cycle", "cz"),
+                    "two_qubit_parallel_cz_gate_xeb_pauli_error_per_cycle", "cz", ()),
 }
+# fSim-family gates the Sycamore-family calibrations cover: Cirq gate type name, fSim angles
+# (theta, phi) in Cirq's convention. sqrt_iswap's calibration serves both signs of theta.
+FSIM_CALIBRATED = {
+    "syc": ("SycamoreGate", [[math.pi / 2, math.pi / 6]]),
+    "sqrt_iswap": ("ISwapPowGate", [[-math.pi / 4, 0.0], [math.pi / 4, 0.0]]),
+}
+
+
+def google_gate_calibrations(processor, names, index):
+    """Per-coupler infidelity and coherent (theta, phi) offset of each fSim-family gate, from the
+    noise properties cirq-google builds from the same published calibration. The Pauli error p
+    becomes the average infidelity 4p/5. Offsets keep theta and phi; on Sycamore-gate entries
+    Cirq's zeta, chi and gamma are zero, on sqrt_iswap ones they are small and left out."""
+    import cirq_google as cg
+    props = cg.engine.load_device_noise_properties(processor)
+    times = {getattr(k, "__name__", str(k)): v * 1e-9 for k, v in props.gate_times_ns.items()}
+    out = {}
+    for name in names:
+        kind, angles = FSIM_CALIBRATED[name]
+        errors, offsets = {}, {}
+        for op, p in props.gate_pauli_errors.items():
+            if op.gate_type.__name__ == kind and len(op.qubits) == 2:
+                errors[tuple(sorted(index[q] for q in op.qubits))] = clip_error(p * 4 / 5)
+        for op, gate in props.fsim_errors.items():
+            if op.gate_type.__name__ == kind:
+                offsets[tuple(sorted(index[q] for q in op.qubits))] = [float(gate.theta), float(gate.phi)]
+        out[name] = {"angles": angles, "time_2q": times.get(kind),
+                     "error_2q": clip_error(median(list(errors.values()))),
+                     "offset": [median([o[0] for o in offsets.values()]), median([o[1] for o in offsets.values()])],
+                     "coupler_errors": [[a, b, e] for (a, b), e in sorted(errors.items())],
+                     "coupler_offsets": [[a, b, *o] for (a, b), o in sorted(offsets.items())]}
+    return out
 
 
 def google_devices():
     import cirq_google as cg
     version = metadata.version("cirq-google")
     out = {}
-    for processor, (text, t1q, t2q, metric, gate) in GOOGLE.items():
+    for processor, (text, t1q, t2q, metric, gate, fsim_gates) in GOOGLE.items():
         device = cg.engine.create_device_from_processor_id(processor)
         cal = cg.engine.load_median_device_calibration(processor)
         grid = sorted(device.metadata.qubit_set)
@@ -264,17 +304,21 @@ def google_devices():
         edges = set(couplers)
         couplers = {k: v for k, v in couplers.items() if v is not None}
         name = "google_" + processor
+        natives = [gate] + [g for g in fsim_gates if g != gate]
         out[name] = device_dict(
-            name, len(grid), edges, native={"one_qubit": ["phased_xz", "rz"], "two_qubit": [gate]},
+            name, len(grid), edges, native={"one_qubit": ["phased_xz", "rz"], "two_qubit": natives},
             qubits=qubits, couplers=couplers, time_1q=t1q, time_2q=t2q,
             coordinates=[(q.col, -q.row) for q in grid],
-            description=f"{text}, native {gate.upper()}: median calibration from Google's published device data, "
-                        "every qubit and coupler with its own values. T2 is not published here, so idle dephasing "
-                        "follows T1 only.",
+            description=f"{text}, native {' and '.join(g.upper() for g in natives)}: median calibration from Google's "
+                        "published device data, every qubit and coupler with its own values"
+                        + (", and each fSim-type gate's per-coupler error and coherent theta/phi offset"
+                           if fsim_gates else "") + ". T2 is not published here, so idle dephasing follows T1 only.",
             source=f"Google calibration and device specification distributed in cirq-google {version} (Apache-2.0); "
                    "gate durations from Google's publications.",
             hardware={"vendor": "Google", "processor": text, "native_two_qubit_gate": gate,
                       "grid_qubits": [[q.row, q.col] for q in grid]})
+        if fsim_gates:
+            out[name]["gate_calibrations"] = google_gate_calibrations(processor, fsim_gates, index)
     return out
 
 

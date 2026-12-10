@@ -105,9 +105,32 @@ The result is an ordinary device file: use it anywhere a device goes (`--device 
 ## Real chips, benchmark circuits, CAD and annealing
 
 - **Real chips:** `quantum-circuit-simulator devices` lists generated layouts (`kind: layout`) and real chips (`kind: real`): 65 IBM chips such as `ibm_fez`, `ibm_torino`, `ibm_sherbrooke` and `ibm_kyiv`, and Google's `google_willow_pink`, `google_weber` and `google_rainbow`. Each carries its measured per-qubit and per-coupler errors, T1, T2, readout, gate times and coordinates from a dated calibration snapshot. Use them anywhere a device goes: `--device ibm_fez --compile`. Say "the ibm_fez calibration of <snapshot date>", not "ibm_fez today".
+- **Median noise:** add `--device-param noise=median` (or write the device as `google_rainbow:noise=median`; in Python `devices.get("google_rainbow", noise="median")`) to put every qubit and coupler at the chip's median values. Use it whenever the calibration is not from the run you model, such as a 2021 snapshot for a 2020 experiment.
 - **Benchmark circuits:** `quantum-circuit-simulator circuits` lists families and the MQT Bench and Supermarq library; `circuits mqt/qft --size 16 --out qft.qasm` writes one. Sweeps accept library names (`--family mqt/grover --sizes 4,8`), with mean Z as the default observable. `kicked-ising` is IBM's 127-qubit utility experiment.
 - **CAD:** `quantum-circuit-simulator cad ibm_fez --out fez.gds` (or `.dxf`, `.svg`) draws any chip. It is a placement layout, not a fabrication mask.
 - **Annealing:** `quantum-circuit-simulator anneal --model maxcut --lattice regular --size 60,3 --device dwave-advantage` embeds and samples an Ising problem; `--problem p.json` takes any Ising or QUBO. Report `best_energy`, `ground_energy` when present, and `chain_break_fraction`. The samplers model annealing (path-integral Monte Carlo by default); they are not the D-Wave device. Needs the `dwave` extra.
+
+## Google's Sycamore chips, the Sycamore gate and borrowed calibrations
+
+`google_rainbow` (23 qubits, 16 Nov 2021 calibration) and `google_weber` (53 qubits) run Google's Sycamore gate `syc` = fSim(π/2, π/6), used in Google's 2019–2021 experiments (QAOA, the supremacy circuits, Hartree–Fock), as well as √iSWAP. Each coupler carries its own SYC error and coherent θ/φ offset from cirq-google's published calibration. Errors are stored as average infidelity, 4/5 of Google's Pauli error.
+
+- **Gates:** write `syc q[0],q[1];`, `fsim(theta,phi) q[0],q[1];`, `sqrt_iswap` or `iswap` in OpenQASM 2, or pass a Cirq circuit: `interop.from_cirq(circuit)` converts it, and `compile_circuit` accepts Cirq circuits directly. fSim(θ, φ) follows Cirq's `FSimGate`. On these chips fSim-type gates stay native; the compile report's `noise_budget.couplers` lists each coupler's `gate_types` (for example `{"syc": 12}`) and the offset applied. Other two-qubit gates (CX, ZZ, SWAP) become CZ gates, each charged the chip's √iSWAP error, so compile to SYC in Cirq first (`cirq.optimize_for_target_gateset(circuit, gateset=cirq_google.SycamoreTargetGateset())`) to replay a Sycamore experiment.
+- **Place it where the experiment ran:** `layout=chip.grid_index([(7, 6), (7, 5), ...])` or `chip.grid_index(program.labels)` for a Cirq circuit on `GridQubit`s.
+- **Outliers:** the compile report's `noise_budget.outliers` lists every qubit or coupler on the circuit whose error is at least 5× the chip median (`outlier_factor` changes it): readout p01 or p10, one-qubit error, short T1, two-qubit error per gate, and θ or φ offsets. On Rainbow, qubit (7,2) reads |1⟩ as 0 39% of the time, and the SYC on coupler (6,2)–(7,2) has a 14% Pauli error and a −0.59 rad θ offset; Google's 2020 SK line ran through both.
+- **When outliers appear, run the median model too** and report both. An SK QAOA circuit like Google's 2020 one on that line (n = 6, a sample instance with optimised angles), replayed with Rainbow's own values, scores near 0 (energy over the ideal energy); with median values it scores 0.65 at p = 1 and 0.46 at p = 2, in line with the roughly 0.6 and 0.5 Google measured at that size. A conclusion that changes between the two models describes the snapshot, not the experiment.
+
+```python
+import cirq, cirq_google
+from quantum_circuit_simulator import devices
+from quantum_circuit_simulator.compiler import compile_circuit
+from quantum_circuit_simulator.interop import from_cirq
+syc = cirq.optimize_for_target_gateset(circuit, gateset=cirq_google.SycamoreTargetGateset())
+program = from_cirq(syc)                                   # wires in sorted GridQubit order: program.labels
+for noise in ("calibrated", "median"):
+    chip = devices.get("google_rainbow", noise=noise)
+    compiled = compile_circuit(program, chip, layout=chip.grid_index(program.labels))
+    print(noise, compiled.expectation("Z0*Z1").value, compiled.report["noise_budget"].get("outliers"))
+```
 
 ## Hamiltonians and algorithms
 
@@ -137,7 +160,7 @@ Sampling is exact from the density matrix up to 10 qubits, then uses one quantum
 
 ## Results, progress and checkpoints
 
-Every result has `schema` (`quantum-circuit-simulator-<kind>/1`) and `provenance` (versions, request SHA-256, seed, time); quote the provenance when you report a number. `compile` adds a `noise_budget` per qubit and per coupler, and `--schedule` lists every gate with its start time and duration. `--progress` streams one JSON line per completed unit on standard error. `sweep --checkpoint run.jsonl` records finished points, so a rerun after a timeout resumes instead of starting over.
+Every result has `schema` (`quantum-circuit-simulator-<kind>/1`) and `provenance` (versions, request SHA-256, seed, time); quote the provenance when you report a number. `compile` adds a `noise_budget` per qubit and per coupler, with `outliers` (values on the circuit at least 5× the chip median), and `--schedule` lists every gate with its start time and duration. `--progress` streams one JSON line per completed unit on standard error. `sweep --checkpoint run.jsonl` records finished points, so a rerun after a timeout resumes instead of starting over.
 
 ## Recipe
 
@@ -211,4 +234,6 @@ Research workflows, in Python (see the README's research-workflows section for e
 
 - **Cross-check small cases:** on a reduced instance (at most about 20 qubits), `solve(circuit, terms, cross_check=True)` compares Pauli propagation with state simulation and reports `cross_check.agrees`; or compare against `--backend python` or `dense`.
 - **Report truncation fully:** for truncated results, state the threshold and the convergence check, not only the bound. When `bound_informative` is false, say the value rests on convergence alone.
+- **Check a borrowed calibration:** if `noise_budget.outliers` is not empty and the snapshot is not from the run you model, repeat with `noise=median` and report both. Treat the spread between the two as the model's uncertainty, not the shot error.
+- **Read long output safely:** piping any command into `head` or `sed -n` is fine; the command exits quietly when the reader stops.
 - **Mind the noise convention:** noise probabilities are total non-identity Pauli error probabilities. Qiskit Aer's depolarizing parameter λ equals p·4^k/(4^k−1) for k wires.

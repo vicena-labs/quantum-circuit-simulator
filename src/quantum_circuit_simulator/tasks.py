@@ -58,6 +58,7 @@ def _sample(spec, progress):
                                    router=spec.get("router", "greedy"), values=spec.get("values"))
         out = sample_compiled(compiled, shots, seed=seed, method=spec.get("method", "auto"))
         out["compile"] = {k: compiled.report[k] for k in ("device", "swaps", "two_qubit_gates", "depth", "duration_s")}
+        out["compile"]["outliers"] = compiled.report["noise_budget"].get("outliers", [])
         return out
     return sample(spec["circuit"], shots, values=spec.get("values"), seed=seed, method=spec.get("method", "auto"))
 

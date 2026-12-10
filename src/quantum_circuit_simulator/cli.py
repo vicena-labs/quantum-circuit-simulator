@@ -47,6 +47,23 @@ def emit_error(kind, message, status=2, hint=None):
 
 
 def main(argv=None):
+    """Run one command. A reader that closes the pipe early (`guide | head`) ends it quietly with exit 0."""
+    try:
+        code = _main(argv)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # The reader has what it wanted. Point stdout at devnull so the interpreter's final
+        # flush cannot raise again, and exit cleanly as `head` expects.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 0
+
+
+def _main(argv=None):
     p = argparse.ArgumentParser(prog='quantum-circuit-simulator', description='Noisy Pauli expectations and shared-parameter '
                                 'gradients. Every command prints JSON; start with `quantum-circuit-simulator guide`.')
     p.add_argument('--version', action='version', version=__version__)
