@@ -23,6 +23,7 @@ streams JSON-line progress events on standard error.
 """
 from __future__ import annotations
 import argparse
+import errno
 import importlib.util
 import json
 import math
@@ -52,7 +53,9 @@ def main(argv=None):
         code = _main(argv)
         sys.stdout.flush()
         return code
-    except BrokenPipeError:
+    except OSError as error:
+        if not _reader_closed(error):
+            raise
         # The reader has what it wanted. Point stdout at devnull so the interpreter's final
         # flush cannot raise again, and exit cleanly as `head` expects.
         try:
@@ -61,6 +64,12 @@ def main(argv=None):
         except (OSError, ValueError):
             pass
         return 0
+
+
+def _reader_closed(error):
+    """True when a write failed because the reader closed the pipe: BrokenPipeError on POSIX,
+    and on Windows also EINVAL, which is how a write to a closed pipe fails there."""
+    return isinstance(error, BrokenPipeError) or (sys.platform == 'win32' and error.errno == errno.EINVAL)
 
 
 def _main(argv=None):
