@@ -24,7 +24,8 @@ from . import __version__
 OUTPUTS = {
     "result": "results (value, gradient, error bounds) per parameter vector, backend, diagnostics, numerics",
     "plan": "cone sizes, rigorous term bound and recommended commands",
-    "compile": "swaps, depth, duration, layouts, noise_budget (per qubit, per coupler, totals) and, with "
+    "compile": "swaps, depth, duration, layouts, noise_budget (per qubit, per coupler with its gate types, totals, "
+               "and outliers: qubits and couplers on the circuit at least 5x the chip median) and, with "
                "--schedule, every gate's start time and duration",
     "sweep": "rows: size, device, noise_scale, value, ideal, deviation, method, exact, swaps, depth, duration_s",
     "compare": "rows ranking chips: mean deviation, SWAPs, gates and duration",

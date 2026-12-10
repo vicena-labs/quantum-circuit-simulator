@@ -26,6 +26,17 @@ Steps:
    measured Pauli. `noise_scale` multiplies every error and decoherence
    rate, so 0 is noise-free.
 
+fSim-family gates (fsim, syc, sqrt_iswap, iswap) stay native on chips that run
+them (Google's Sycamore-family chips list syc and sqrt_iswap): each takes its
+coupler's calibrated error, duration and coherent (theta, phi) offset for that
+gate. On other chips they become CZ gates. Every other two-qubit gate becomes
+CZ gates, each charged the coupler's default two-qubit error.
+
+The report's noise budget lists, under `outliers`, every qubit and coupler the
+circuit uses whose error is at least `outlier_factor` times the chip's median:
+when the calibration does not come from the run being modelled, compare with
+the chip's median values (devices.get(name, noise="median")).
+
 The result is exact for the routed circuit with the chosen noise model.
 Routing is heuristic: the SWAP count is not minimal.
 """
@@ -40,7 +51,7 @@ from .api import Circuit
 from .interop import (GATE_END, ConversionError, Converted, _DECOMPOSE, _emit, _lower, parse_observable, readout_expand,
                       source_instructions)
 
-TWO_QUBIT = {"CZ", "ECR"}
+TWO_QUBIT = {"CZ", "ECR", "FSIM"}
 Z_TYPE = {"RZ", "Z", "CZ"}   # diagonal gates, which commute with ZZ crosstalk
 
 
@@ -74,13 +85,16 @@ class Compiled:
 
 
 def compile_circuit(circuit, device, *, layout="greedy", router="greedy", noise=True, idle_noise=True,
-                    noise_scale=1.0, values=None, max_terms=DEFAULT_MAX_TERMS, gate_model="thermal"):
+                    noise_scale=1.0, values=None, max_terms=DEFAULT_MAX_TERMS, gate_model="thermal",
+                    outlier_factor=5.0):
     """Compile OpenQASM text, a Qiskit circuit or a gates-only `Circuit` onto `device`.
 
     gate_model "thermal" (default) gives each gate T1/T2 relaxation for its duration and a
     depolarizing error for the rest of its measured infidelity, as hardware errors arise and
     as Qiskit Aer models them; "depolarizing" puts the whole infidelity into a depolarizing
     channel with the same average fidelity.
+    outlier_factor sets how many times the chip's median an error must be for the noise
+    budget's `outliers` to list it (None turns the check off).
     """
     if gate_model not in ("thermal", "depolarizing"):
         raise ValueError('gate_model must be "thermal" or "depolarizing"')
@@ -90,14 +104,14 @@ def compile_circuit(circuit, device, *, layout="greedy", router="greedy", noise=
     if router == "sabre":
         n, physical_instructions, source_order, initial, final, swaps = _sabre(circuit, device, layout, values)
         layout_method = "sabre" if layout == "greedy" else (layout if isinstance(layout, str) else "given")
-        ops, params = _lower(physical_instructions)
+        ops, params = _lower(physical_instructions, fsim=device.keeps_fsim())
         routed_ops = ops
     elif router == "greedy":
         n, instructions, source_order = _instructions(circuit, values)
         if n > device.n_qubits:
             raise ConversionError(f"the circuit has {n} qubits; {device.name} has {device.n_qubits}",
                                   "choose a larger device")
-        ops, params = _lower(instructions)
+        ops, params = _lower(instructions, fsim=device.keeps_fsim())
         initial, layout_method = _layout(layout, n, ops, device)
         routed_ops, final, swaps = _route(ops, initial, device)
     else:
@@ -110,6 +124,20 @@ def compile_circuit(circuit, device, *, layout="greedy", router="greedy", noise=
     schedule = facts.pop("schedule")
     budget = facts.pop("noise_budget")
     _add_readout(budget, readout, final)
+    if outlier_factor is not None and noise:
+        used = sorted({int(q) for q in budget["qubits"]} | set(final) | set(initial))
+        pairs = {tuple(int(q) for q in key.split("-")): [g if g in device.gate_calibrations else ""
+                                                       for g in entry.get("gate_types", {})]
+                 for key, entry in budget["couplers"].items() if entry.get("gates")}
+        budget["outliers"] = device.outliers(used, pairs, outlier_factor)
+        budget["outlier_factor"] = outlier_factor
+        if budget["outliers"]:
+            budget["outlier_note"] = (
+                f"{len(budget['outliers'])} value(s) on this circuit are at least {outlier_factor:g}x the chip median. "
+                "If the calibration is not from the run you model, simulate with the chip's median values too "
+                "(devices.get(name, noise='median'), --device-param noise=median or the device spec "
+                "'NAME:noise=median'); a conclusion that changes between the two describes the snapshot, "
+                "not the experiment.")
     report = {"device": device.name, "router": router, "layout": layout_method,
               "logical_qubits": n, "swaps": swaps, **facts, "noise": bool(noise), "idle_noise": bool(idle_noise and noise),
               "noise_scale": noise_scale, "initial_layout": initial, "final_layout": final, "noise_budget": budget}
@@ -132,6 +160,9 @@ def _instructions(circuit, values):
     if isinstance(circuit, Circuit):
         instructions = []
         for stage in circuit._impl.stages:
+            if stage.name == "FSIM" and stage.param < 0:
+                instructions.append(("fsim", list(stage.wires), [stage.angle, stage.phi or 0.0]))
+                continue
             if stage.name not in {"H", "SX", "X", "Y", "Z", "RX", "RY", "RZ", "CZ", "ECR"}:
                 raise ConversionError(f"cannot compile a {stage.name} stage", "compile a gates-only circuit; "
                                       "the device adds noise")
@@ -523,6 +554,18 @@ def _schedule(ops, device, noise, idle, scale=1.0, thermal=False):
         virtual = prim == "RZ" and not topo
         magic = tetron_cost(prim, base, index, topo) if topo and len(wires) == 1 else 0
         duration = 0.0 if virtual else durations[len(wires)] * max(1, magic)
+        gate_type, offset = None, (0.0, 0.0)
+        if len(wires) == 2:
+            # A decomposed gate is labelled by the primitive simulated (cz), charged the coupler's default error.
+            gate_type = prim.lower() if prim != "FSIM" else "fsim"
+            if prim == "FSIM":
+                found = device.fsim_calibration(base[0], base[1]) if index < 0 else None
+                if found:
+                    gate_type = found[0]
+                    duration = found[1]["time_2q"] or duration
+                    if scale:
+                        offset = device.coupler_gate(gate_type, *wires)[1]
+                        base = (base[0] + offset[0] * scale, base[1] + offset[1] * scale)
         start = max(busy.get(w, 0.0) for w in wires)
         if zz_rate and prim not in Z_TYPE:  # ZZ commutes with Z-type gates, so it can wait past them
             for w in wires:
@@ -536,7 +579,7 @@ def _schedule(ops, device, noise, idle, scale=1.0, thermal=False):
                 if w in started and gap > 0:
                     decay(w, gap)
         out.append((prim, wires, base, index, weight))
-        schedule.append({"gate": prim.lower(), "qubits": list(wires), "start_s": start, "duration_s": duration,
+        schedule.append({"gate": gate_type if prim == "FSIM" else prim.lower(), "qubits": list(wires), "start_s": start, "duration_s": duration,
                          **({"parameter": index} if index >= 0 else {})})
         if not virtual:
             depth = max(level.get(w, 0) for w in wires) + 1
@@ -545,10 +588,17 @@ def _schedule(ops, device, noise, idle, scale=1.0, thermal=False):
         if len(wires) == 2:
             two += 1
             # The coupler's own infidelity when the chip gives one, as a depolarizing probability.
-            error = device.coupler_error(*wires) if scale else 0.
+            if gate_type in device.gate_calibrations:
+                error = device.coupler_gate(gate_type, *wires)[0] if scale else 0.
+            else:
+                error = device.coupler_error(*wires) if scale else 0.
             key = f"{min(wires)}-{max(wires)}"
             entry = couplers.setdefault(key, {})
             entry["gates"] = entry.get("gates", 0) + 1
+            types = entry.setdefault("gate_types", {})
+            types[gate_type] = types.get(gate_type, 0) + 1
+            if any(offset) and scale:
+                entry[f"{gate_type}_offset_rad"] = [offset[0] * scale, offset[1] * scale]
             if error:
                 pending[(min(wires), max(wires))] = (wires, error * scale, duration)
                 entry["gate_error"] = entry.get("gate_error", 0.0) + error * scale

@@ -18,12 +18,24 @@ gate infidelities to the depolarizing probabilities Quantum Circuit Simulator si
 Catalogue noise values are illustrative typical figures for each technology,
 not calibration data for any particular chip; override them for real devices.
 Names describe architecture styles and do not imply a vendor's endorsement.
+
+Real chips carry every qubit's and coupler's own calibrated values. `get(name, noise="median")`
+(or `Device.median_noise()`) gives the same chip with every qubit and coupler at the chip's
+median instead, for modelling an experiment with a calibration taken at another time:
+a qubit that was broken in the snapshot then cannot dominate the result. `Device.outliers`
+lists the qubits and couplers whose error is several times the chip's median.
+
+A chip can calibrate more than one two-qubit gate. `gate_calibrations` holds, for each fSim-type
+gate (Google's Sycamore gate `syc`, fSim(pi/2, pi/6), and `sqrt_iswap`), its angles, duration,
+infidelity per coupler and coherent (theta, phi) offset per coupler; the compiler keeps such
+gates native on chips that list them.
 """
 from __future__ import annotations
 
 import gzip
 import json
 import math
+import statistics
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -71,6 +83,7 @@ class Device:
     qubit_overrides: dict = field(default_factory=dict)  # q -> {error_1q, readout, t1, t2}, overriding the chip's
     crosstalk: dict = field(default_factory=dict)        # {"spectator_error": r, "zz_hz": zeta}
     coordinates: tuple = ()  # (x, y) of each qubit in lattice units, for drawing the chip; () when unknown
+    gate_calibrations: dict = field(default_factory=dict)  # fSim-type gate -> angles, errors, offsets (see above)
 
     def __post_init__(self):
         if self.family not in FAMILIES:
@@ -138,6 +151,9 @@ class Device:
         if not all(math.isfinite(v) for xy in coordinates for v in xy):
             raise ValueError("coordinates must be finite")
         object.__setattr__(self, "coordinates", coordinates)
+        object.__setattr__(self, "gate_calibrations", {
+            str(name): _calibration(name, cal, set(self.topology.edges))
+            for name, cal in (self.gate_calibrations or {}).items()})
 
     def positions(self):
         """(x, y) of every qubit: the chip's own coordinates, else a deterministic force-directed layout."""
@@ -150,6 +166,136 @@ class Device:
     def coupler_error(self, a, b):
         """Two-qubit infidelity of the coupler (a, b): its own value, else error_2q."""
         return self.coupler_errors.get(tuple(sorted((a, b))), self.error_2q)
+
+    def keeps_fsim(self):
+        """Whether the compiler keeps fSim-type gates native on this chip instead of decomposing them into CZ."""
+        two = {g.lower() for g in self.native_gates.get("two_qubit", [])}
+        return bool(two & FSIM_NATIVE) or bool(self.gate_calibrations)
+
+    def fsim_calibration(self, theta, phi):
+        """(name, calibration) of the calibrated gate fSim(theta, phi) is, or None."""
+        for name, cal in self.gate_calibrations.items():
+            for t, f in cal["angles"]:
+                if _same_angle(theta, t, 2 * math.pi) and _same_angle(phi, f, 2 * math.pi):
+                    return name, cal
+        return None
+
+    def coupler_gate(self, name, a, b):
+        """(infidelity, (theta offset, phi offset)) of calibrated gate `name` on coupler (a, b):
+        the coupler's own values, else the gate's chip-wide (median) ones."""
+        cal = self.gate_calibrations[name]
+        key = tuple(sorted((a, b)))
+        error = cal["coupler_errors"].get(key, cal["error_2q"])
+        return (self.error_2q if error is None else error), cal["coupler_offsets"].get(key, cal["offset"])
+
+    def grid_index(self, labels):
+        """Physical qubit numbers of chip labels such as Google's (row, column) grid qubits, or
+        cirq.GridQubit objects, in order; for compile_circuit(..., layout=...)."""
+        grid = self.parameters.get("hardware", {}).get("grid_qubits")
+        if not grid:
+            raise ValueError(f"{self.name} has no grid-qubit labels; give physical qubit numbers instead")
+        index = {tuple(rc): i for i, rc in enumerate(grid)}
+        out = []
+        for label in labels:
+            key = (label.row, label.col) if hasattr(label, "row") else tuple(int(v) for v in label)
+            if key not in index:
+                raise ValueError(f"{self.name} has no qubit {key}")
+            out.append(index[key])
+        return out
+
+    def label(self, q):
+        """A qubit's name on the chip: Google's "(row, col)" where known, else its number."""
+        grid = self.parameters.get("hardware", {}).get("grid_qubits")
+        return f"({grid[q][0]},{grid[q][1]})" if grid and q < len(grid) else str(q)
+
+    # ------------------------------------------------------------ medians and outliers
+    def medians(self):
+        """The chip's median of every per-qubit and per-coupler value, over all its qubits and couplers."""
+        def med(values):
+            values = [v for v in values if v is not None]
+            return statistics.median(values) if values else None
+        qs = range(self.n_qubits)
+        readouts = [self.qubit(q, "readout") for q in qs]
+        readouts = [r for r in readouts if r]
+        out = {"error_1q": med(self.qubit(q, "error_1q") for q in qs),
+               "readout": (med(r[0] for r in readouts), med(r[1] for r in readouts)) if readouts else None,
+               "t1": med(self.qubit(q, "t1") for q in qs), "t2": med(self.qubit(q, "t2") for q in qs),
+               "error_2q": med(self.coupler_error(a, b) for a, b in self.edges), "gates": {}}
+        for name, cal in self.gate_calibrations.items():
+            gates = [self.coupler_gate(name, a, b) for a, b in self.edges]
+            out["gates"][name] = {"error_2q": med(e for e, _ in gates),
+                                  "offset": (med(o[0] for _, o in gates) or 0.0, med(o[1] for _, o in gates) or 0.0)}
+        return out
+
+    def median_noise(self):
+        """The same chip with every qubit and coupler at the chip's median values.
+
+        Per-qubit T1, T2, readout and one-qubit error, per-coupler two-qubit error, and each
+        calibrated gate's per-coupler error and coherent offset become the chip's medians.
+        Use it to model an experiment with a calibration from another time, where one broken
+        qubit or coupler in the snapshot would otherwise decide the result."""
+        m = self.medians()
+        cals = {name: {**cal, "error_2q": m["gates"][name]["error_2q"], "offset": m["gates"][name]["offset"],
+                       "coupler_errors": {}, "coupler_offsets": {}} for name, cal in self.gate_calibrations.items()}
+        t2 = m["t2"] if self.t2 is not None or any("t2" in v for v in self.qubit_overrides.values()) else None
+        return replace(self, name=f"{self.name} (median noise)", error_1q=m["error_1q"], error_2q=m["error_2q"],
+                       readout=m["readout"], t1=m["t1"], t2=t2, coupler_errors={}, qubit_overrides={},
+                       gate_calibrations=cals,
+                       parameters={**self.parameters, "noise_values": "median"})
+
+    def outliers(self, qubits=None, couplers=None, factor=5.0):
+        """Qubits and couplers whose error is at least `factor` times the chip's median.
+
+        Checks readout (each of p01 and p10), one-qubit error and T1 (shorter by `factor`) for
+        `qubits`, and the two-qubit error of each coupler in `couplers`, per calibrated gate, with
+        its coherent theta and phi offsets (at least `factor` times the median's size, and over
+        0.02 rad). qubits and couplers default to the whole chip; couplers may be
+        {(a, b): [gate names]} to check only the gates a circuit used there ("" for the chip's
+        default two-qubit gate). Each entry gives the element, its chip label, the quantity,
+        its value, the chip median and the ratio."""
+        m = self.medians()
+        qubits = range(self.n_qubits) if qubits is None else qubits
+        if couplers is None:
+            couplers = {e: [""] + list(self.gate_calibrations) for e in self.edges}
+        elif not isinstance(couplers, dict):
+            couplers = {tuple(sorted(c)): [""] + list(self.gate_calibrations) for c in couplers}
+        found = []
+
+        def flag(kind, where, label, quantity, value, median, ratio):
+            if median is not None and value is not None and ratio >= factor:
+                found.append({"element": kind, kind: where, "label": label, "quantity": quantity,
+                              "value": value, "median": median, "ratio": round(ratio, 2)})
+
+        def ratio(value, median):
+            return value / median if median else (math.inf if value else 0.0)
+
+        for q in sorted(set(int(q) for q in qubits)):
+            label = self.label(q)
+            pair = self.qubit(q, "readout")
+            if pair and m["readout"]:
+                for side, key in ((0, "readout_p01"), (1, "readout_p10")):
+                    flag("qubit", q, label, key, pair[side], m["readout"][side], ratio(pair[side], m["readout"][side]))
+            e1 = self.qubit(q, "error_1q")
+            flag("qubit", q, label, "error_1q", e1, m["error_1q"], ratio(e1 or 0, m["error_1q"]))
+            t1 = self.qubit(q, "t1")
+            if t1 and m["t1"]:
+                flag("qubit", q, label, "t1_short", t1, m["t1"], m["t1"] / t1)
+        for pair in sorted(tuple(sorted(int(q) for q in c)) for c in couplers):
+            a, b = pair
+            label = f"{self.label(a)}-{self.label(b)}"
+            names = couplers.get(pair, couplers.get((b, a), [""]))
+            for name in dict.fromkeys(names):
+                if name == "" or name not in self.gate_calibrations:
+                    flag("coupler", [a, b], label, "error_2q", self.coupler_error(a, b), m["error_2q"],
+                         ratio(self.coupler_error(a, b) or 0, m["error_2q"]))
+                    continue
+                error, (dt, dp) = self.coupler_gate(name, a, b)
+                gm = m["gates"][name]
+                flag("coupler", [a, b], label, f"{name}_error", error, gm["error_2q"], ratio(error or 0, gm["error_2q"]))
+                for value, med, key in ((dt, gm["offset"][0], "theta_offset_rad"), (dp, gm["offset"][1], "phi_offset_rad")):
+                    if abs(value) > 0.02:
+                        flag("coupler", [a, b], label, f"{name}_{key}", value, med, abs(value) / max(abs(med), 1e-12))
+        return found
 
     @property
     def n_qubits(self):
@@ -194,7 +340,14 @@ class Device:
                  "readout": self.readout, "t1": self.t1, "t2": self.t2,
                  "time_1q": self.time_1q, "time_2q": self.time_2q, "parameters": self.parameters,
                  "qubits_with_own_noise": len(self.qubit_overrides), "couplers_with_own_error": len(self.coupler_errors),
-                 "crosstalk": self.crosstalk}
+                 "crosstalk": self.crosstalk,
+                 **({"gate_calibrations": {name: {"angles": [list(a) for a in cal["angles"]],
+                                                  "error_2q": cal["error_2q"], "time_2q": cal["time_2q"],
+                                                  "offset_rad": list(cal["offset"]),
+                                                  "couplers_with_own_values": len(cal["coupler_errors"])}
+                                           for name, cal in self.gate_calibrations.items()}}
+                    if self.gate_calibrations else {}),
+                 **({"noise_values": self.parameters["noise_values"]} if "noise_values" in self.parameters else {})}
         if self.n_qubits <= 2000:
             far = self.distances(0)
             facts["connected"] = min(far) >= 0
@@ -238,7 +391,7 @@ class Device:
     def with_noise(self, **changes):
         """A copy with some noise or timing fields replaced."""
         allowed = {"error_1q", "error_2q", "readout", "t1", "t2", "time_1q", "time_2q", "coupler_errors",
-                   "qubit_overrides", "crosstalk"}
+                   "qubit_overrides", "crosstalk", "gate_calibrations"}
         unknown = set(changes) - allowed
         if unknown:
             raise ValueError(f"unknown noise fields {sorted(unknown)}; use {sorted(allowed)}")
@@ -257,6 +410,12 @@ class Device:
                                             for k, v in values.items()} for q, values in self.qubit_overrides.items()},
                        crosstalk={"spectator_error": scale(self.crosstalk.get("spectator_error", 0.)) or 0.,
                                   "zz_hz": self.crosstalk.get("zz_hz", 0.) * factor},
+                       gate_calibrations={name: {**cal, "error_2q": scale(cal["error_2q"]),
+                                                 "offset": tuple(v * factor for v in cal["offset"]),
+                                                 "coupler_errors": {k: scale(v) for k, v in cal["coupler_errors"].items()},
+                                                 "coupler_offsets": {k: tuple(v * factor for v in o)
+                                                                     for k, o in cal["coupler_offsets"].items()}}
+                                          for name, cal in self.gate_calibrations.items()},
                        name=f"{self.name} (noise x{factor:g})")
 
     def uncoupled_pairs(self, circuit):
@@ -287,14 +446,16 @@ class Device:
                                         for q, values in sorted(self.qubit_overrides.items())]}
                    if self.qubit_overrides else {}),
                 **({"crosstalk": dict(self.crosstalk)} if self.crosstalk else {}),
-                **({"coordinates": [list(xy) for xy in self.coordinates]} if self.coordinates else {})}
+                **({"coordinates": [list(xy) for xy in self.coordinates]} if self.coordinates else {}),
+                **({"gate_calibrations": {name: _calibration_dict(cal) for name, cal in self.gate_calibrations.items()}}
+                   if self.gate_calibrations else {})}
 
     @classmethod
     def from_dict(cls, data):
         """A Device from to_dict() output or a hand-written chip description."""
         known = {"schema", "name", "family", "n_qubits", "edges", "native_gates", "error_1q", "error_2q",
                  "readout", "t1", "t2", "time_1q", "time_2q", "description", "source", "parameters",
-                 "coupler_errors", "qubit_overrides", "crosstalk", "coordinates"}
+                 "coupler_errors", "qubit_overrides", "crosstalk", "coordinates", "gate_calibrations"}
         unknown = set(data) - known
         if unknown:
             raise ValueError(f"unknown device fields {sorted(unknown)}")
@@ -316,7 +477,8 @@ class Device:
                    qubit_overrides={int(item["qubit"]): {k: v for k, v in item.items() if k != "qubit"}
                                     for item in data.get("qubit_overrides", [])},
                    crosstalk=data.get("crosstalk", {}),
-                   coordinates=tuple(tuple(xy) for xy in data.get("coordinates", [])))
+                   coordinates=tuple(tuple(xy) for xy in data.get("coordinates", [])),
+                   gate_calibrations=data.get("gate_calibrations", {}))
 
     def to_json(self, path=None):
         text = json.dumps(self.to_dict(), indent=1)
@@ -324,6 +486,75 @@ class Device:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
         return text
+
+
+FSIM_NATIVE = {"syc", "sqrt_iswap", "sqrt_iswap_inv", "iswap", "fsim"}
+
+
+def _same_angle(a, b, period):
+    return abs((a - b + period / 2) % period - period / 2) < 1e-6
+
+
+def _calibration(name, cal, edges):
+    """A gate calibration in canonical form, validated; per-coupler entries off the chip are dropped,
+    so editing a chip's couplers keeps the rest of the calibration."""
+    unknown = set(cal) - {"angles", "error_2q", "time_2q", "offset", "coupler_errors", "coupler_offsets"}
+    if unknown:
+        raise ValueError(f"gate calibration {name!r} takes angles, error_2q, time_2q, offset, coupler_errors "
+                         f"and coupler_offsets, not {sorted(unknown)}")
+    angles = tuple((float(t), float(f)) for t, f in cal.get("angles", ()))
+    if not angles:
+        raise ValueError(f"gate calibration {name!r} needs its fSim angles, e.g. [[1.5708, 0.5236]] for syc")
+
+    def error(value):
+        if value is not None and not (math.isfinite(value) and 0 <= value < 1):
+            raise ValueError(f"gate calibration {name!r}: errors must be in [0, 1)")
+        return None if value is None else float(value)
+
+    def pairs(items, width):   # JSON lists [a, b, values...] or a mapping {(a, b): value}
+        rows = items.items() if isinstance(items, dict) else ((tuple(r[:2]), r[2:] if width > 1 else r[2])
+                                                               for r in items)
+        out = {}
+        for pair, value in rows:
+            key = tuple(sorted(int(q) for q in pair))
+            if key in edges:
+                out[key] = value
+        return out
+    offset = tuple(float(v) for v in cal.get("offset", (0.0, 0.0)))
+    time = cal.get("time_2q")
+    if time is not None and not (math.isfinite(time) and time > 0):
+        raise ValueError(f"gate calibration {name!r}: time_2q must be positive")
+    offsets = {k: tuple(float(x) for x in v) for k, v in pairs(cal.get("coupler_offsets", {}), 2).items()}
+    if len(offset) != 2 or any(len(v) != 2 or not all(map(math.isfinite, v)) for v in [offset, *offsets.values()]):
+        raise ValueError(f"gate calibration {name!r}: offsets are finite (theta, phi) pairs")
+    return {"angles": angles, "error_2q": error(cal.get("error_2q")), "time_2q": None if time is None else float(time),
+            "offset": offset, "coupler_errors": {k: error(v) for k, v in pairs(cal.get("coupler_errors", {}), 1).items()},
+            "coupler_offsets": offsets}
+
+
+def _calibration_dict(cal):
+    return {"angles": [list(a) for a in cal["angles"]], "error_2q": cal["error_2q"], "time_2q": cal["time_2q"],
+            "offset": list(cal["offset"]),
+            "coupler_errors": [[a, b, e] for (a, b), e in sorted(cal["coupler_errors"].items())],
+            "coupler_offsets": [[a, b, *o] for (a, b), o in sorted(cal["coupler_offsets"].items())]}
+
+
+def remap_calibrations(calibrations, mapping):
+    """Gate calibrations with qubits renumbered by `mapping` (old -> new; pairs with a qubit missing
+    from it are dropped). A list of mappings tiles copies, as for modular chips."""
+    mappings = mapping if isinstance(mapping, list) else [mapping]
+    out = {}
+    for name, cal in calibrations.items():
+        errors, offsets = {}, {}
+        for m in mappings:
+            for (a, b), e in cal["coupler_errors"].items():
+                if a in m and b in m:
+                    errors[tuple(sorted((m[a], m[b])))] = e
+            for (a, b), o in cal["coupler_offsets"].items():
+                if a in m and b in m:
+                    offsets[tuple(sorted((m[a], m[b])))] = o
+        out[name] = {**cal, "coupler_errors": errors, "coupler_offsets": offsets}
+    return out
 
 
 FAMILIES = {"superconducting", "trapped-ion", "neutral-atom", "topological", "annealer", "custom"}
@@ -626,7 +857,10 @@ def catalog():
                   "parameters": defaults} for name, (_, defaults, text) in CATALOG.items()]
     real = [{"name": name, "kind": "real", "family": d["family"], "n_qubits": d["n_qubits"],
              "description": d["description"], "snapshot": d["parameters"]["hardware"].get("snapshot_date"),
-             "processor": d["parameters"]["hardware"].get("processor")} for name, d in sorted(real_devices().items())]
+             "processor": d["parameters"]["hardware"].get("processor"),
+             "parameters": {"noise": "calibrated (default) | median"},
+             **({"native_two_qubit_gates": d["native_gates"]["two_qubit"]} if len(d["native_gates"]["two_qubit"]) > 1
+                else {})} for name, d in sorted(real_devices().items())]
     return generated + real
 
 
@@ -644,12 +878,20 @@ def get(name, **parameters):
     """A generated catalogue layout, a real chip from a calibration snapshot, or a device JSON file."""
     if name.endswith(".json"):
         with open(name, encoding="utf-8") as f:
-            return Device.from_dict(json.load(f))
+            chip = Device.from_dict(json.load(f))
+        if set(parameters) - {"noise"}:
+            raise ValueError("a device file takes only noise=calibrated|median")
+        return chip.median_noise() if parameters.get("noise") == "median" else chip
+    noise = parameters.pop("noise", "calibrated")
+    if noise not in ("calibrated", "median"):
+        raise ValueError('noise must be "calibrated" (every qubit and coupler with its own values) or "median" '
+                         "(every qubit and coupler at the chip's median)")
     if name in real_devices():
         if parameters:
-            raise ValueError(f"{name} is a real chip and takes no parameters; derive variants with "
+            raise ValueError(f"{name} is a real chip and takes only noise=calibrated|median; derive variants with "
                              "design.vary_qubits, Device.scaled_noise or Device.with_noise")
-        return Device.from_dict(real_devices()[name])
+        chip = Device.from_dict(real_devices()[name])
+        return chip.median_noise() if noise == "median" else chip
     if name not in CATALOG:
         raise KeyError(f"unknown device {name!r}; run `quantum-circuit-simulator devices` for layouts and real "
                        "chips, or pass a .json file")
@@ -658,5 +900,7 @@ def get(name, **parameters):
     if unknown:
         raise ValueError(f"{name} takes parameters {sorted(defaults)}, not {sorted(unknown)}")
     chip = builder(**parameters)
+    if noise == "median":
+        chip = chip.median_noise()
     # Record the generator, so design.expand can grow the chip with the same architecture.
     return replace(chip, parameters={**chip.parameters, "catalog": name, "catalog_parameters": {**defaults, **parameters}})

@@ -94,3 +94,28 @@ def test_cli_rejects_truncation_on_exact_only_backends():
     completed=cli(['run','-','--backend','python','--min-coefficient','1e-3'],json.dumps(EXAMPLE))
     assert completed.returncode==2
     assert 'truncation' in json.loads(completed.stdout)['error']['message']
+
+
+
+@pytest.mark.parametrize('command', ['guide', 'devices', 'capabilities'])
+def test_closed_pipe_exits_quietly(command):
+    """A reader that stops early (`guide | head -65`) must not cause a BrokenPipeError traceback.
+    The pipe's read end is closed before the command writes, so every write fails, deterministically."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run([sys.executable, '-m', 'quantum_circuit_simulator', command], stdout=write,
+                              stderr=subprocess.PIPE, timeout=60)
+    finally:
+        os.close(write)
+    assert done.stderr == b''
+    assert done.returncode == 0
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='needs a POSIX shell and head')
+def test_guide_piped_into_head():
+    script = f'"{sys.executable}" -m quantum_circuit_simulator guide | head -1; echo "status=${{PIPESTATUS[0]}}"'
+    done = subprocess.run(['bash', '-c', script], text=True, capture_output=True, timeout=60)
+    assert done.stderr == ''
+    assert done.stdout.splitlines()[0].startswith('# Quantum Circuit Simulator')
+    assert done.stdout.strip().endswith('status=0')
